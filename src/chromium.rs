@@ -9,6 +9,11 @@
 //!
 //! The browser commits to the database every few seconds, so a copy is only made when the
 //! database has changed since the last read.
+//!
+//! Current versions (checked against Chrome 158) only add a download to the table once it has
+//! finished (an interrupted one isn't added at all), and write it to
+//! `Unconfirmed 123456.crdownload` until then, so a download in progress is usually not found
+//! here. This still helps with browser versions that record downloads as they go.
 
 use rusqlite::{Connection, OpenFlags};
 use std::{

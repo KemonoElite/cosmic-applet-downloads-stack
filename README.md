@@ -17,8 +17,8 @@ A downloads applet for the [COSMIC](https://github.com/pop-os/cosmic-epoch) desk
 - **Picture previews** - photos and images show a small copy of themselves instead of a file-type icon, turned the right way up and with rounded corners
   - Supports JPEG, PNG, WebP, GIF, BMP, TIFF, ICO, QOI, TGA, and SVG
   - Each picture is decoded once in the background and kept in memory, so the stack opens instantly and previews fill in as they're ready
-- **Downloads in progress** - unfinished downloads get their own **Downloads** card between the fan and the panel, with a progress bar on each, updated every second
-  - Shows "4.5 MB of 12 MB" for Chromium-based browsers, and a counting size with an animated bar for the rest (see [Download progress](#download-progress))
+- **Downloads in progress** - unfinished downloads get their own **Downloads** card between the fan and the panel, with a live progress bar on each, updated every second while the stack is open (a download that starts after you open it shows up too)
+  - Shows how much has arrived and how fast ("4.5 MB · 2.1 MB/s"), and the total too ("4.5 MB of 12 MB") when the browser has recorded it (see [Download progress](#download-progress))
   - Marks a download **Stalled** after 30 seconds without growing, and **Interrupted** when the browser reports it failed or paused
 - **Always current** - the folder is re-scanned every time the stack opens, so it is never stale
 - **Tidy by default** - hidden files, `.tmp` files, and the empty placeholder Firefox writes next to a `.part` file are left out
@@ -28,17 +28,17 @@ A downloads applet for the [COSMIC](https://github.com/pop-os/cosmic-epoch) desk
 
 ## Download progress
 
-A partial file on its own doesn't say how big the finished download will be, so where the total comes from depends on the browser:
+A partial file on its own doesn't say how big the finished download will be, or (for Chromium-based browsers) even what it's called. Every download in progress gets an animated bar with the size received so far and the current speed; the bar fills up instead when the total is known.
 
 | Browser | Partial file | Progress shown |
 |---|---|---|
-| Brave, Chrome, Chromium, Vivaldi, Edge, Opera | `.crdownload` | Filling bar with received and total size |
-| Firefox | `.part` | Animated bar with a counting size |
-| Epiphany and others | `.download`, `.opdownload` | Animated bar with a counting size |
+| Brave, Chrome, Chromium, Vivaldi, Edge, Opera | `Unconfirmed 123456.crdownload` | **New download**, animated bar, counting size and speed |
+| Firefox | `.part` | File name, animated bar, counting size and speed |
+| Epiphany and others | `.download`, `.opdownload` | File name, animated bar, counting size and speed |
 
-- **Chromium-based browsers** record each download's expected size in their `History` database. The applet copies that database to `$XDG_RUNTIME_DIR/cosmic-applet-downloads-stack/` (memory-backed), reads only the unfinished downloads (path, expected size, and state), and deletes the copy. Nothing else in your history is read. Both native and Flatpak installs of these browsers are found, across every profile.
-- The browser writes to that database every few seconds, so the total can take a moment to appear after a download starts.
-- While a "Save as" dialog is open, Chromium names the file `Unconfirmed 123456.crdownload` and hasn't recorded it yet, so the bar animates. The real name and total appear once you've picked where to save it.
+- **Chromium-based browsers** write every download to a placeholder named `Unconfirmed 123456.crdownload` and only give it its real name once it's finished, so until then the card calls it **New download**. They also leave a download out of their `History` database until it's done, so the total isn't known while it runs.
+- Older versions did record downloads as they went, so the applet still checks that database and, when a download is there, shows its real name and "of 12 MB" total. It copies the database to `$XDG_RUNTIME_DIR/cosmic-applet-downloads-stack/` (memory-backed), reads only the unfinished downloads (path, expected size, and state), and deletes the copy. Nothing else in your history is read. Both native and Flatpak installs of these browsers are found, across every profile. This is only done while a `.crdownload` file is in the folder.
+- The speed is measured from how fast the file grows, so it appears a second after the stack opens.
 
 Clicking a download in progress opens the Downloads folder.
 

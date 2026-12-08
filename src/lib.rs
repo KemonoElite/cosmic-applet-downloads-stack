@@ -78,7 +78,8 @@ const DOWNLOAD_PADDING: [u16; 2] = [4, 8];
 /// Between a download's name line and its bar.
 const PROGRESS_SPACING: u16 = 4;
 const BAR_GIRTH: f32 = 4.0;
-/// How often the stack re-reads the folder while something is downloading.
+/// How often the stack re-reads the folder while it's open, so downloads in progress update and
+/// new ones show up.
 const PROGRESS_REFRESH: Duration = Duration::from_secs(1);
 
 pub fn run() -> cosmic::iced::Result {
@@ -99,6 +100,8 @@ struct DownloadsStack {
     decoding: HashSet<PathBuf>,
     /// Downloads in progress, newest first.
     downloading: Vec<Entry>,
+    /// How fast each download in progress is growing.
+    rates: downloads::Rates,
     /// Icons by name list, so refreshing a download's progress doesn't look them up again.
     icon_cache: HashMap<Vec<String>, icon::Handle>,
     loaded: bool,
@@ -147,6 +150,7 @@ impl cosmic::Application for DownloadsStack {
                 files: Vec::new(),
                 decoding: HashSet::new(),
                 downloading: Vec::new(),
+                rates: downloads::Rates::default(),
                 icon_cache: HashMap::new(),
                 loaded: false,
                 scanning: false,
@@ -171,6 +175,7 @@ impl cosmic::Application for DownloadsStack {
                 }
                 // Scan the folder every time the stack opens, so it's never stale.
                 self.scanning = true;
+                self.rates.clear();
                 return Task::batch([
                     cosmic::surface::surface_task(cosmic::surface::action::app_popup(
                         |_| Default::default(),
@@ -359,7 +364,9 @@ impl cosmic::Application for DownloadsStack {
     fn subscription(&self) -> Subscription<Message> {
         let token = activation_token_subscription(0).map(Message::Token);
 
-        if self.popup.is_some() && !self.downloading.is_empty() {
+        // Kept up to date for as long as the stack is open, so a download that starts after
+        // it opened still shows up, and one that finishes moves into the fan.
+        if self.popup.is_some() {
             Subscription::batch([
                 token,
                 iced::time::every(PROGRESS_REFRESH).map(|_| Message::Refresh),
@@ -380,6 +387,8 @@ impl DownloadsStack {
         self.dir = dir;
         self.downloading = scan.downloading;
         self.downloading.truncate(MAX_DOWNLOADS);
+        self.rates
+            .update(&mut self.downloading, std::time::Instant::now());
 
         let mut to_decode = Vec::new();
         self.files = scan
@@ -600,7 +609,13 @@ fn downloads_card<'a>(downloading: &[Entry]) -> Element<'a, Message> {
     let mut list = column![heading].spacing(CARD_SPACING).width(Length::Fill);
     for entry in downloading {
         if let Some(progress) = entry.progress {
-            list = list.push(download_row(entry.name.clone(), progress));
+            // Chromium's "Unconfirmed 123456" names nothing; it gets its real name when done.
+            let name = if entry.unconfirmed {
+                fl!("unnamed-download")
+            } else {
+                entry.name.clone()
+            };
+            list = list.push(download_row(name, progress));
         }
     }
 
@@ -613,9 +628,9 @@ fn downloads_card<'a>(downloading: &[Entry]) -> Element<'a, Message> {
 
 /// One download: name on the left, size on the right, and the bar underneath.
 ///
-/// The bar fills up when the size is known (Chromium-based browsers). Otherwise it animates
-/// while data arrives, and the size counts up. Clicking opens the Downloads folder, since the
-/// file can't be opened yet.
+/// The bar fills up when the size is known. Otherwise it animates while data arrives, and the
+/// size counts up with the speed beside it. Clicking opens the Downloads folder, since the file
+/// can't be opened yet.
 fn download_row<'a>(name: String, progress: Progress) -> Element<'a, Message> {
     let name = text::body(name)
         .wrapping(Wrapping::None)
@@ -648,8 +663,9 @@ fn download_row<'a>(name: String, progress: Progress) -> Element<'a, Message> {
         .into()
 }
 
-/// "4.5 MB of 12 MB", "4.5 MB" when the total isn't known, with "Stalled" or "Interrupted" in
-/// front when the download isn't moving.
+/// "4.5 MB of 12 MB", "4.5 MB" when the total isn't known, then the speed ("· 2.1 MB/s") once
+/// it's measured. "Stalled" or "Interrupted" goes in front, and no speed, when the download
+/// isn't moving.
 fn progress_caption(progress: Progress) -> String {
     let received = downloads::format_size(progress.received);
     let size = match progress.total {
@@ -661,7 +677,14 @@ fn progress_caption(progress: Progress) -> String {
         None => received,
     };
     match progress.state {
-        State::Active => size,
+        State::Active => match progress.rate {
+            Some(rate) => fl!(
+                "progress-rate",
+                size = size,
+                rate = downloads::format_size(rate)
+            ),
+            None => size,
+        },
         State::Stalled => fl!("progress-stalled", size = size),
         State::Interrupted => fl!("progress-interrupted", size = size),
     }

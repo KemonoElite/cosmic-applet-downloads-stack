@@ -3,8 +3,12 @@ open-in-files = Open in Files
 no-downloads = No downloads yet
 no-downloads-folder = Couldn't find your Downloads folder
 
-## Under a download in progress
+## A download in progress
+# In place of the name, for a Chromium-based browser's download it hasn't named yet
+unnamed-download = New download
 progress-of = { $received } of { $total }
+# $size is the line above or a plain size, $rate a size such as "2.1 MB"
+progress-rate = { $size } · { $rate }/s
 progress-stalled = Stalled · { $size }
 progress-interrupted = Interrupted · { $size }
 
