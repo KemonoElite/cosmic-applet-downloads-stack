@@ -7,14 +7,15 @@
 //! size and modification time, so each picture is decoded once while the applet runs, and again
 //! only if the file changes.
 
-use cosmic::iced::widget::image::Handle;
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex, MutexGuard, PoisonError},
     time::SystemTime,
 };
+
+use cosmic::iced::widget::image::Handle;
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 
 /// Longest side of a preview, in pixels. The fan draws it 32 logical px across, so this stays
 /// sharp up to 3x scaling.
@@ -39,7 +40,10 @@ pub struct Thumbnail {
 
 impl Thumbnail {
     /// Width and height that fit inside a `side` px square, keeping the picture's shape.
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "preview sides are at most SIZE pixels"
+    )]
     pub fn fit(&self, side: f32) -> (f32, f32) {
         let longest = self.width.max(self.height).max(1) as f32;
         (

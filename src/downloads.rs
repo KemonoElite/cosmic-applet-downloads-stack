@@ -2,13 +2,15 @@
 
 //! Reading the Downloads folder. Nothing here touches the UI, so it runs on a blocking thread.
 
-use crate::{chromium, thumbnails};
 use std::{
+    cmp::Reverse,
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
+
+use crate::{chromium, thumbnails};
 
 /// Suffixes browsers add while a download is still being written.
 /// `.part`: Firefox; `.crdownload`: Chromium-based; `.download`: Epiphany/Safari; `.opdownload`: Opera.
@@ -25,7 +27,7 @@ const RATE_SMOOTHING: f64 = 0.3;
 pub struct Entry {
     /// The file on disk; for a download in progress, the partial file.
     pub path: PathBuf,
-    /// What to show: the file name, or for a download in progress the name it will have.
+    /// The file name, or for a download in progress the name it will have.
     pub name: String,
     /// A Chromium download still under its placeholder name (`Unconfirmed 123456.crdownload`),
     /// so `name` says nothing about the file.
@@ -38,8 +40,10 @@ pub struct Entry {
     pub picture: Option<thumbnails::Stamp>,
 }
 
+/// How far along a download in progress is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Progress {
+    /// Bytes written so far.
     pub received: u64,
     /// `None` when the size isn't known: Firefox, current Chromium-based browsers until they're
     /// done, or a server that doesn't send one.
@@ -59,11 +63,31 @@ pub enum State {
 }
 
 impl Progress {
+    /// A partial file of `received` bytes, last written at `modified`.
+    fn partial(received: u64, modified: SystemTime, now: SystemTime) -> Self {
+        let idle = now.duration_since(modified).unwrap_or_default();
+        Self {
+            received,
+            total: None,
+            rate: None,
+            state: if idle > STALLED_AFTER {
+                State::Stalled
+            } else {
+                State::Active
+            },
+        }
+    }
+
     /// 0.0 to 1.0, when the total is known.
     pub fn fraction(&self) -> Option<f32> {
         let total = self.total?;
-        #[allow(clippy::cast_precision_loss)]
-        Some((self.received as f64 / total as f64).clamp(0.0, 1.0) as f32)
+        #[expect(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            reason = "a fraction for a progress bar needs no more precision than f32 holds"
+        )]
+        let fraction = (self.received as f64 / total as f64).clamp(0.0, 1.0) as f32;
+        Some(fraction)
     }
 }
 
@@ -87,82 +111,31 @@ pub struct Scan {
     pub downloading: Vec<Entry>,
 }
 
+/// An entry along with what [`scan`] sorts and filters by.
+struct Item {
+    modified: SystemTime,
+    len: u64,
+    entry: Entry,
+}
+
 /// The `limit` most recently modified finished items in `dir`, and every download in progress.
-/// Hidden files are skipped.
+/// Hidden and temporary files are skipped.
 pub fn scan(dir: &Path, limit: usize) -> Scan {
     let Ok(read_dir) = fs::read_dir(dir) else {
         return Scan::default();
     };
 
     let now = SystemTime::now();
-    let mut items: Vec<(SystemTime, u64, Entry)> = read_dir
+    let mut items: Vec<Item> = read_dir
         .filter_map(Result::ok)
-        .filter_map(|dirent| {
-            let file_name = dirent.file_name().to_string_lossy().into_owned();
-            if file_name.starts_with('.') || file_name.to_lowercase().ends_with(".tmp") {
-                return None;
-            }
-            let path = dirent.path();
-            // Follows symlinks, so broken ones are skipped.
-            let meta = fs::metadata(&path).ok()?;
-            let modified = meta.modified().ok()?;
-
-            let unconfirmed = is_unconfirmed(&file_name);
-            let (name, progress) = match strip_partial(&file_name) {
-                Some(final_name) => {
-                    let stalled = now
-                        .duration_since(modified)
-                        .is_ok_and(|idle| idle > STALLED_AFTER);
-                    let progress = Progress {
-                        received: meta.len(),
-                        total: None,
-                        rate: None,
-                        state: if stalled {
-                            State::Stalled
-                        } else {
-                            State::Active
-                        },
-                    };
-                    (final_name.to_owned(), Some(progress))
-                }
-                None => (file_name, None),
-            };
-
-            let icon_names = icon_names(Path::new(&name), meta.is_dir());
-            let picture = (progress.is_none() && meta.is_file() && thumbnails::supported(&path))
-                .then_some(thumbnails::Stamp {
-                    len: meta.len(),
-                    modified,
-                });
-            Some((
-                modified,
-                meta.len(),
-                Entry {
-                    path,
-                    name,
-                    unconfirmed,
-                    icon_names,
-                    progress,
-                    picture,
-                },
-            ))
-        })
+        .filter_map(|dirent| read_item(&dirent, now))
         .collect();
+    hide_firefox_placeholders(&mut items);
+    items.sort_by_key(|item| Reverse(item.modified));
 
-    // Firefox creates an empty file under the final name next to the `.part`; show only one.
-    let downloading: HashSet<String> = items
-        .iter()
-        .filter(|(_, _, entry)| entry.progress.is_some())
-        .map(|(_, _, entry)| entry.name.clone())
-        .collect();
-    items.retain(|(_, len, entry)| {
-        entry.progress.is_some() || *len > 0 || !downloading.contains(&entry.name)
-    });
-
-    items.sort_by_key(|(modified, _, _)| std::cmp::Reverse(*modified));
     let (mut downloading, mut files): (Vec<Entry>, Vec<Entry>) = items
         .into_iter()
-        .map(|(_, _, entry)| entry)
+        .map(|item| item.entry)
         .partition(|entry| entry.progress.is_some());
     files.truncate(limit);
 
@@ -170,13 +143,67 @@ pub fn scan(dir: &Path, limit: usize) -> Scan {
     Scan { files, downloading }
 }
 
-/// Fills in the expected size of Chromium downloads, and their real name ("Unconfirmed
-/// 123456.crdownload" becomes the file's name), for the downloads the browser has recorded.
+/// `None` for hidden files, temporary files and broken symlinks.
+fn read_item(dirent: &fs::DirEntry, now: SystemTime) -> Option<Item> {
+    let file_name = dirent.file_name().to_string_lossy().into_owned();
+    let path = dirent.path();
+    let is_temporary = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"));
+    if file_name.starts_with('.') || is_temporary {
+        return None;
+    }
+
+    // Follows symlinks, so broken ones are skipped.
+    let meta = fs::metadata(&path).ok()?;
+    let modified = meta.modified().ok()?;
+    let len = meta.len();
+
+    let unconfirmed = is_unconfirmed(&file_name);
+    let (name, progress) = match strip_partial(&file_name) {
+        Some(final_name) => (
+            final_name.to_owned(),
+            Some(Progress::partial(len, modified, now)),
+        ),
+        None => (file_name, None),
+    };
+
+    let icon_names = icon_names(Path::new(&name), meta.is_dir());
+    let picture = (progress.is_none() && meta.is_file() && thumbnails::supported(&path))
+        .then_some(thumbnails::Stamp { len, modified });
+
+    Some(Item {
+        modified,
+        len,
+        entry: Entry {
+            path,
+            name,
+            unconfirmed,
+            icon_names,
+            progress,
+            picture,
+        },
+    })
+}
+
+/// Firefox creates an empty file under the final name next to the `.part`; only the download in
+/// progress is kept.
+fn hide_firefox_placeholders(items: &mut Vec<Item>) {
+    let downloading: HashSet<String> = items
+        .iter()
+        .filter(|item| item.entry.progress.is_some())
+        .map(|item| item.entry.name.clone())
+        .collect();
+    items.retain(|item| {
+        item.entry.progress.is_some() || item.len > 0 || !downloading.contains(&item.entry.name)
+    });
+}
+
+/// Fills in the expected size, state and real name of the Chromium downloads the browser has
+/// recorded.
 ///
-/// Current Chromium-based browsers (Brave, Chrome, ...) keep a download under its "Unconfirmed"
-/// name and leave it out of the database until it finishes, so for those nothing is found and the
-/// download keeps a counting size and speed instead. Browser versions that record downloads as
-/// they go still get their total and name here.
+/// Current Chromium-based browsers only record a download once it has finished, so for those
+/// nothing is found and the download keeps a counting size and speed instead.
 fn add_browser_totals(entries: &mut [Entry]) {
     let has_crdownload = entries.iter().any(|entry| {
         entry.progress.is_some()
@@ -191,12 +218,13 @@ fn add_browser_totals(entries: &mut [Entry]) {
 
     let downloads = chromium::unfinished();
     for entry in entries.iter_mut() {
-        let Some(download) = find_download(&downloads, &entry.path) else {
-            continue;
-        };
         let Some(progress) = &mut entry.progress else {
             continue;
         };
+        let Some(download) = find_download(&downloads, &entry.path) else {
+            continue;
+        };
+
         progress.total = download.total;
         if download.interrupted {
             progress.state = State::Interrupted;
@@ -223,6 +251,43 @@ struct Sample {
     rate: Option<f64>,
 }
 
+impl Sample {
+    fn first(received: u64, at: Instant) -> Self {
+        Self {
+            at,
+            received,
+            rate: None,
+        }
+    }
+
+    /// The sample after this one, when the file is `received` bytes long at `at`.
+    fn next(self, received: u64, at: Instant) -> Self {
+        // The file shrank because the browser started it over.
+        let Some(grown) = received.checked_sub(self.received) else {
+            return Self::first(received, at);
+        };
+        let elapsed = at.saturating_duration_since(self.at);
+        // Too soon to tell; keep measuring from this sample.
+        if elapsed < MIN_RATE_INTERVAL {
+            return self;
+        }
+
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "byte counts far beyond 2^52 aren't downloaded between two scans"
+        )]
+        let measured = grown as f64 / elapsed.as_secs_f64();
+        let rate = self
+            .rate
+            .map_or(measured, |rate| rate + RATE_SMOOTHING * (measured - rate));
+        Self {
+            at,
+            received,
+            rate: Some(rate),
+        }
+    }
+}
+
 impl Rates {
     /// Sets the `rate` of each download in `entries` from the previous scan, and forgets the
     /// downloads that are gone.
@@ -232,42 +297,23 @@ impl Rates {
             let Some(progress) = &mut entry.progress else {
                 continue;
             };
-            let sample = match self.samples.get(&entry.path) {
-                // Too soon to tell; keep measuring from the earlier scan.
-                Some(prev)
-                    if progress.received >= prev.received
-                        && now.saturating_duration_since(prev.at) < MIN_RATE_INTERVAL =>
-                {
-                    *prev
-                }
-                Some(prev) if progress.received >= prev.received => {
-                    let secs = now.saturating_duration_since(prev.at).as_secs_f64();
-                    #[allow(clippy::cast_precision_loss)]
-                    let measured = (progress.received - prev.received) as f64 / secs;
-                    let rate = prev
-                        .rate
-                        .map_or(measured, |rate| rate + RATE_SMOOTHING * (measured - rate));
-                    Sample {
-                        at: now,
-                        received: progress.received,
-                        rate: Some(rate),
-                    }
-                }
-                // New, or the file shrank because the browser started it over.
-                _ => Sample {
-                    at: now,
-                    received: progress.received,
-                    rate: None,
-                },
-            };
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            {
-                progress.rate = sample
-                    .rate
-                    .filter(|_| progress.state == State::Active)
-                    .map(|rate| rate.round() as u64)
-                    .filter(|&rate| rate > 0);
-            }
+            let sample = self.samples.get(&entry.path).map_or_else(
+                || Sample::first(progress.received, now),
+                |prev| prev.next(progress.received, now),
+            );
+
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "the rate is finite and never negative, since files are only measured while they grow"
+            )]
+            let rate = sample
+                .rate
+                .filter(|_| progress.state == State::Active)
+                .map(|rate| rate.round() as u64)
+                .filter(|&rate| rate > 0);
+            progress.rate = rate;
+
             samples.insert(entry.path.clone(), sample);
         }
         self.samples = samples;
@@ -289,7 +335,8 @@ fn is_unconfirmed(file_name: &str) -> bool {
 }
 
 /// The browser's record for the partial file at `path`. The browser may have stored the real path
-/// of a symlinked Downloads folder, so resolved paths are compared too, then the file name alone.
+/// of a symlinked Downloads folder, so resolved paths are compared too, then the file name alone
+/// when it's unambiguous.
 fn find_download<'a>(
     downloads: &'a HashMap<PathBuf, chromium::Download>,
     path: &Path,
@@ -302,11 +349,11 @@ fn find_download<'a>(
     {
         return Some(download);
     }
+
     let name = path.file_name()?;
     let mut by_name = downloads
         .values()
         .filter(|download| download.current_path.file_name() == Some(name));
-    // Only when the name is unambiguous.
     match (by_name.next(), by_name.next()) {
         (Some(download), None) => Some(download),
         _ => None,
@@ -343,7 +390,11 @@ pub fn format_size(bytes: u64) -> String {
     if bytes < 1000 {
         return format!("{bytes} B");
     }
-    #[allow(clippy::cast_precision_loss)]
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "only three significant digits are shown"
+    )]
     let mut size = bytes as f64 / 1000.0;
     let mut unit = 0;
     // 999.5 and up would round to "1000", so it's shown in the next unit instead.

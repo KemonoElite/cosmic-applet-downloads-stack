@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::sync::LazyLock;
+
 use i18n_embed::{
     DefaultLocalizer, LanguageLoader, Localizer,
     fluent::{FluentLanguageLoader, fluent_language_loader},
 };
 use rust_embed::RustEmbed;
-use std::sync::LazyLock;
 
 #[derive(RustEmbed)]
 #[folder = "i18n/"]
@@ -13,14 +14,13 @@ struct Localizations;
 
 pub static LANGUAGE_LOADER: LazyLock<FluentLanguageLoader> = LazyLock::new(|| {
     let loader: FluentLanguageLoader = fluent_language_loader!();
-
     loader
         .load_fallback_language(&Localizations)
-        .expect("Error while loading fallback language");
-
+        .expect("the English translation is embedded at build time");
     loader
 });
 
+/// Looks up a translated string, with optional `name = value` arguments.
 #[macro_export]
 macro_rules! fl {
     ($message_id:literal) => {{
@@ -32,16 +32,12 @@ macro_rules! fl {
     }};
 }
 
-// Get the `Localizer` to be used for localizing this library.
-pub fn localizer() -> Box<dyn Localizer> {
-    Box::from(DefaultLocalizer::new(&*LANGUAGE_LOADER, &Localizations))
-}
-
+/// Picks the translation for the desktop's languages, falling back to English.
 pub fn localize() {
-    let localizer = localizer();
+    let localizer = DefaultLocalizer::new(&*LANGUAGE_LOADER, &Localizations);
     let requested_languages = i18n_embed::DesktopLanguageRequester::requested_languages();
 
     if let Err(error) = localizer.select(&requested_languages) {
-        eprintln!("Error while loading language for Downloads Stack {error}");
+        tracing::error!("couldn't load a translation: {error}");
     }
 }

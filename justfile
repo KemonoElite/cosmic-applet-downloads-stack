@@ -31,7 +31,7 @@ build-release *args: (build-debug '--release' args)
 
 # Runs clippy the same way CI would
 check *args:
-    cargo clippy --all-features {{ args }} -- -W clippy::pedantic
+    cargo clippy --all-targets --all-features {{ args }}
 
 # Runs the applet from the build directory (open it from a COSMIC session)
 run *args:

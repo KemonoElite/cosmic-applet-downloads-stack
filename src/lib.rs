@@ -1,16 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+//! A COSMIC panel applet that fans out the most recent files in the Downloads folder, with a card
+//! for the downloads still in progress.
+
 mod chromium;
 mod downloads;
 mod icons;
 mod localize;
 mod thumbnails;
 
-use crate::downloads::{Entry, Progress, Scan, State};
-use crate::thumbnails::{Lookup, Thumbnail};
-use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit, Wrapping};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
 use cosmic::{
-    Element, Task, app,
+    Application, Element, Task, app,
     applet::{
         cosmic_panel_config::PanelAnchor,
         menu_button,
@@ -19,69 +26,67 @@ use cosmic::{
     cctk::sctk::reexports::calloop,
     iced::{
         self, Alignment, Background, Border, Length, Limits, Padding, Subscription,
+        core::text::{Ellipsize, EllipsizeHeightLimit, Wrapping},
         widget::{column, row},
         window,
     },
-    surface, theme,
+    surface::{self, action::LiveSettings},
+    theme,
     widget::{self, icon, progress_bar, space, text},
-};
-use std::{
-    borrow::Cow,
-    collections::{HashMap, HashSet},
-    path::PathBuf,
-    time::Duration,
 };
 use tokio::sync::Semaphore;
 
-/// How many recent items the stack shows.
-const MAX_ITEMS: usize = 10;
-/// Widest a label may get (px). Longer names are shortened in the middle, so the extension
-/// stays visible.
-const LABEL_MAX_WIDTH: f32 = 400.0;
-const ICON_SIZE: u16 = 32;
-/// Corner rounding of a picture's preview.
-const THUMBNAIL_RADIUS: f32 = 4.0;
-/// At most this many pictures are decoded at once, which keeps memory in check when a folder of
-/// large photos is opened for the first time.
-static DECODING: Semaphore = Semaphore::const_new(2);
-/// How far (px) the fan bends sideways at its far end.
-const ARC_DEPTH: f32 = 40.0;
-/// The popup fits the fan up to this width. A full-width label, its icon and the arc need ~540.
-const POPUP_MAX_WIDTH: f32 = 600.0;
+use crate::{
+    downloads::{Entry, Progress, Rates, Scan, State},
+    thumbnails::{Lookup, Stamp, Thumbnail},
+};
 
-// The fan is drawn tighter than a regular applet menu. COSMIC's spacing tokens are menu-sized
-// (and grow with the interface density setting), so the fan keeps its own measurements.
-/// Space around the whole fan.
-const FAN_PADDING: u16 = 8;
-/// Between rows.
-const ROW_SPACING: u16 = 2;
-/// Above and below each row.
-const ROW_PADDING: f32 = 2.0;
-/// Left and right of each row, before the arc is added.
-const ROW_EDGE: f32 = 8.0;
-/// Between the label and its icon.
-const LABEL_GAP: u16 = 10;
-/// Inside the label pill: vertical, horizontal.
-const PILL_PADDING: [u16; 2] = [4, 10];
-/// Downloads in progress get their own card between the fan and the panel.
-/// At most this many are listed.
+/// How many finished files the fan shows.
+const MAX_ITEMS: usize = 10;
+/// How many downloads in progress the card lists.
 const MAX_DOWNLOADS: usize = 5;
-/// The card is at least this wide, even when the fan above it is narrower.
+/// How often the folder is re-read while the stack is open.
+const PROGRESS_REFRESH: Duration = Duration::from_secs(1);
+/// At most this many pictures are decoded at once, which bounds memory when a folder of large
+/// photos is opened for the first time.
+static DECODING: Semaphore = Semaphore::const_new(2);
+
+/// A full-width label, its icon and the arc need about 540 px.
+const POPUP_MAX_WIDTH: f32 = 600.0;
+const POPUP_MAX_HEIGHT: f32 = 1000.0;
+
+// The fan is drawn tighter than a regular applet menu. COSMIC's spacing tokens are menu-sized and
+// grow with the interface density setting, so the fan keeps its own measurements (px).
+const ICON_SIZE: u16 = 32;
+const THUMBNAIL_RADIUS: f32 = 4.0;
+/// Longer names are shortened in the middle, so the extension stays visible.
+const LABEL_MAX_WIDTH: f32 = 400.0;
+/// How far the fan bends sideways at its far end.
+const ARC_DEPTH: f32 = 40.0;
+const FAN_PADDING: u16 = 8;
+const ROW_SPACING: u16 = 2;
+const ROW_PADDING: f32 = 2.0;
+/// Horizontal row padding, before the arc is added.
+const ROW_EDGE: f32 = 8.0;
+const LABEL_GAP: u16 = 10;
+/// Vertical, horizontal.
+const PILL_PADDING: [u16; 2] = [4, 10];
+
+/// The card is at least this wide, even under a narrower fan.
 const CARD_MIN_WIDTH: f32 = 300.0;
-/// Between the fan and the card.
 const CARD_GAP: u16 = 8;
-/// Inside the card, and between its heading and downloads.
 const CARD_PADDING: u16 = 8;
 const CARD_SPACING: u16 = 4;
-/// Inside one download: vertical, horizontal.
+/// Vertical, horizontal.
 const DOWNLOAD_PADDING: [u16; 2] = [4, 8];
-/// Between a download's name line and its bar.
 const PROGRESS_SPACING: u16 = 4;
 const BAR_GIRTH: f32 = 4.0;
-/// How often the stack re-reads the folder while it's open, so downloads in progress update and
-/// new ones show up.
-const PROGRESS_REFRESH: Duration = Duration::from_secs(1);
 
+/// Runs the applet until the panel stops it.
+///
+/// # Errors
+///
+/// Returns an error if the applet's window or event loop can't be set up.
 pub fn run() -> cosmic::iced::Result {
     icons::add_nixos_profile_dirs();
     localize::localize();
@@ -93,17 +98,17 @@ struct DownloadsStack {
     core: cosmic::app::Core,
     popup: Option<window::Id>,
     dir: Option<PathBuf>,
-    /// Finished files, newest first, with the icon or preview resolved once per scan rather than
-    /// on every redraw.
+    /// Finished files, newest first, with their preview resolved once per scan rather than on
+    /// every redraw.
     files: Vec<(Entry, Preview)>,
-    /// Pictures being decoded for a preview, so a refresh doesn't start them again.
+    /// Pictures being decoded, so a refresh doesn't start them again.
     decoding: HashSet<PathBuf>,
     /// Downloads in progress, newest first.
     downloading: Vec<Entry>,
-    /// How fast each download in progress is growing.
-    rates: downloads::Rates,
-    /// Icons by name list, so refreshing a download's progress doesn't look them up again.
+    rates: Rates,
+    /// Keyed by icon name list, so refreshing progress doesn't look icons up again.
     icon_cache: HashMap<Vec<String>, icon::Handle>,
+    /// At least one scan has finished.
     loaded: bool,
     /// A scan is running; refresh ticks are skipped until it's done.
     scanning: bool,
@@ -119,7 +124,6 @@ enum Message {
     Loaded(Option<PathBuf>, Scan),
     /// A picture's preview is ready, or `None` if it couldn't be decoded.
     Thumbnail(PathBuf, Option<Thumbnail>),
-    /// Re-read the folder to update downloads in progress.
     Refresh,
     Open(PathBuf),
     OpenFolder,
@@ -127,7 +131,16 @@ enum Message {
     Surface(surface::Action<Message>),
 }
 
-impl cosmic::Application for DownloadsStack {
+/// What sits to the right of a label in the fan.
+#[derive(Debug, Clone)]
+enum Preview {
+    /// A themed icon, or an SVG drawn as is.
+    Icon(icon::Handle),
+    /// A small copy of the picture itself.
+    Picture(Thumbnail),
+}
+
+impl Application for DownloadsStack {
     type Executor = cosmic::SingleThreadExecutor;
     type Flags = ();
     type Message = Message;
@@ -142,23 +155,21 @@ impl cosmic::Application for DownloadsStack {
     }
 
     fn init(core: cosmic::app::Core, _flags: ()) -> (Self, app::Task<Self::Message>) {
-        (
-            Self {
-                core,
-                popup: None,
-                dir: downloads::dir(),
-                files: Vec::new(),
-                decoding: HashSet::new(),
-                downloading: Vec::new(),
-                rates: downloads::Rates::default(),
-                icon_cache: HashMap::new(),
-                loaded: false,
-                scanning: false,
-                token_tx: None,
-                pending_open: None,
-            },
-            Task::none(),
-        )
+        let applet = Self {
+            core,
+            popup: None,
+            dir: downloads::dir(),
+            files: Vec::new(),
+            decoding: HashSet::new(),
+            downloading: Vec::new(),
+            rates: Rates::default(),
+            icon_cache: HashMap::new(),
+            loaded: false,
+            scanning: false,
+            token_tx: None,
+            pending_open: None,
+        };
+        (applet, Task::none())
     }
 
     fn on_close_requested(&self, id: window::Id) -> Option<Message> {
@@ -168,46 +179,18 @@ impl cosmic::Application for DownloadsStack {
     fn update(&mut self, message: Self::Message) -> app::Task<Self::Message> {
         match message {
             Message::TogglePopup => {
-                if let Some(p) = self.popup.take() {
-                    return cosmic::surface::surface_task(cosmic::surface::action::destroy_popup(
-                        p,
-                    ));
-                }
-                // Scan the folder every time the stack opens, so it's never stale.
-                self.scanning = true;
-                self.rates.clear();
-                return Task::batch([
-                    cosmic::surface::surface_task(cosmic::surface::action::app_popup(
-                        |_| Default::default(),
-                        |app: &mut DownloadsStack| {
-                            let new_id = window::Id::unique();
-                            app.popup.replace(new_id);
-
-                            let mut popup_settings = app.core.applet.get_popup_settings(
-                                app.core.main_window_id().unwrap(),
-                                new_id,
-                                None,
-                                None,
-                                None,
-                            );
-                            popup_settings.positioner.size_limits = Limits::NONE
-                                .max_width(POPUP_MAX_WIDTH)
-                                .min_width(1.)
-                                .max_height(1080.)
-                                .min_height(1.);
-                            popup_settings
-                        },
-                        None,
-                    )),
-                    scan(),
-                ]);
+                return if self.popup.is_some() {
+                    self.close_popup()
+                } else {
+                    self.open_popup()
+                };
             }
             Message::Closed(id) => {
                 if self.popup == Some(id) {
                     self.popup = None;
                 }
             }
-            Message::Loaded(dir, scan) => return self.loaded(dir, scan),
+            Message::Loaded(dir, scan) => return self.apply_scan(dir, scan),
             Message::Thumbnail(path, thumbnail) => {
                 self.decoding.remove(&path);
                 if let Some(thumbnail) = thumbnail
@@ -233,21 +216,17 @@ impl cosmic::Application for DownloadsStack {
                 }
                 return self.close_popup();
             }
-            Message::Token(u) => match u {
-                TokenUpdate::Init(tx) => {
-                    self.token_tx = Some(tx);
-                }
-                TokenUpdate::Finished => {
-                    self.token_tx = None;
-                }
+            Message::Token(update) => match update {
+                TokenUpdate::Init(tx) => self.token_tx = Some(tx),
+                TokenUpdate::Finished => self.token_tx = None,
                 TokenUpdate::ActivationToken { token, .. } => {
                     if let Some(path) = self.pending_open.take() {
                         open(path, token);
                     }
                 }
             },
-            Message::Surface(a) => {
-                return cosmic::task::message(cosmic::Action::Surface(a));
+            Message::Surface(action) => {
+                return cosmic::task::message(cosmic::Action::Surface(action));
             }
         }
         Task::none()
@@ -273,99 +252,31 @@ impl cosmic::Application for DownloadsStack {
     }
 
     fn view_window(&self, id: window::Id) -> Element<'_, Message> {
-        if !matches!(self.popup, Some(p) if p == id) {
+        if self.popup != Some(id) {
             return widget::text("").into();
         }
 
-        let content = if self.dir.is_none() {
-            column![message_row(fl!("no-downloads-folder"))].padding(FAN_PADDING)
+        let content = if self.dir.is_some() {
+            self.stack()
         } else {
-            // Built nearest-to-the-panel first, so `d` is the distance along the fan.
-            let mut rows: Vec<Element<'_, Message>> = self
-                .files
-                .iter()
-                .enumerate()
-                .map(|(d, (entry, preview))| {
-                    fan_row(
-                        entry.name.clone(),
-                        preview.clone(),
-                        d,
-                        Message::Open(entry.path.clone()),
-                    )
-                })
-                .collect();
-
-            if self.loaded && self.files.is_empty() && self.downloading.is_empty() {
-                rows.push(message_row(fl!("no-downloads")));
-            }
-
-            rows.push(fan_row(
-                fl!("open-in-files"),
-                Preview::Icon(
-                    icon::from_name("folder-open-symbolic")
-                        .size(ICON_SIZE)
-                        .handle(),
-                ),
-                self.files.len(),
-                Message::OpenFolder,
-            ));
-
-            // Keeps the card below from getting cramped under a narrow fan.
-            if !self.downloading.is_empty() {
-                rows.push(space::horizontal().width(CARD_MIN_WIDTH).into());
-            }
-
-            let panel_at_bottom = matches!(self.core.applet.anchor, PanelAnchor::Bottom);
-            // With a bottom panel the newest file sits at the bottom, like the macOS Dock.
-            if panel_at_bottom {
-                rows.reverse();
-            }
-
-            // Rows are only as wide as their content and line up on the right, so a long name
-            // grows the fan to the left and the icons stay put.
-            let fan = iced::widget::Column::with_children(rows)
-                .spacing(ROW_SPACING)
-                .align_x(Alignment::End);
-
-            // The Downloads card goes between the fan and the panel.
-            let mut parts: Vec<Element<'_, Message>> = vec![fan.into()];
-            if !self.downloading.is_empty() {
-                let card = downloads_card(&self.downloading);
-                if matches!(self.core.applet.anchor, PanelAnchor::Top) {
-                    parts.insert(0, card);
-                } else {
-                    parts.push(card);
-                }
-            }
-
-            iced::widget::Column::with_children(parts)
-                .spacing(CARD_GAP)
-                .align_x(Alignment::End)
+            column![message_row(fl!("no-downloads-folder"))]
                 .padding(FAN_PADDING)
-                // The card asks for the full width; with the column set to shrink, "full" is
-                // the fan's width rather than the popup's maximum.
-                .width(Length::Shrink)
+                .into()
         };
 
-        // popup_container is a fixed 360 px wide; let it fit the fan instead.
+        // `popup_container` is a fixed 360 px wide by default; let it fit the fan instead.
         self.core
             .applet
             .popup_container(content)
-            .limits(
-                Limits::NONE
-                    .min_width(1.)
-                    .max_width(POPUP_MAX_WIDTH)
-                    .min_height(1.)
-                    .max_height(1000.),
-            )
+            .limits(popup_limits())
             .into()
     }
 
     fn subscription(&self) -> Subscription<Message> {
         let token = activation_token_subscription(0).map(Message::Token);
 
-        // Kept up to date for as long as the stack is open, so a download that starts after
-        // it opened still shows up, and one that finishes moves into the fan.
+        // While the stack is open, a download that starts shows up and one that finishes moves
+        // into the fan.
         if self.popup.is_some() {
             Subscription::batch([
                 token,
@@ -382,13 +293,47 @@ impl cosmic::Application for DownloadsStack {
 }
 
 impl DownloadsStack {
+    /// Opens the popup and rescans the folder, so the stack is never stale.
+    fn open_popup(&mut self) -> app::Task<Message> {
+        let Some(parent) = self.core.main_window_id() else {
+            return Task::none();
+        };
+
+        self.scanning = true;
+        self.rates.clear();
+
+        let popup = surface::action::app_popup(
+            |_: &DownloadsStack| LiveSettings::default(),
+            move |app: &mut DownloadsStack| {
+                let id = window::Id::unique();
+                app.popup = Some(id);
+
+                let mut settings = app
+                    .core
+                    .applet
+                    .get_popup_settings(parent, id, None, None, None);
+                settings.positioner.size_limits = popup_limits();
+                settings
+            },
+            None,
+        );
+
+        Task::batch([cosmic::surface::surface_task(popup), scan()])
+    }
+
+    fn close_popup(&mut self) -> app::Task<Message> {
+        match self.popup.take() {
+            Some(id) => cosmic::surface::surface_task(surface::action::destroy_popup(id)),
+            None => Task::none(),
+        }
+    }
+
     /// Takes in a fresh scan of the folder, and starts decoding any new pictures.
-    fn loaded(&mut self, dir: Option<PathBuf>, scan: Scan) -> app::Task<Message> {
+    fn apply_scan(&mut self, dir: Option<PathBuf>, scan: Scan) -> app::Task<Message> {
         self.dir = dir;
         self.downloading = scan.downloading;
         self.downloading.truncate(MAX_DOWNLOADS);
-        self.rates
-            .update(&mut self.downloading, std::time::Instant::now());
+        self.rates.update(&mut self.downloading, Instant::now());
 
         let mut to_decode = Vec::new();
         self.files = scan
@@ -405,22 +350,18 @@ impl DownloadsStack {
         let files = &self.files;
         thumbnails::retain(|path| files.iter().any(|(entry, _)| entry.path == path));
 
-        let jobs: Vec<_> = to_decode
-            .into_iter()
-            .filter(|(path, _)| self.decoding.insert(path.clone()))
-            .map(|(path, stamp)| decode_thumbnail(path, stamp))
-            .collect();
-        Task::batch(jobs)
+        let decoding = &mut self.decoding;
+        Task::batch(
+            to_decode
+                .into_iter()
+                .filter(|(path, _)| decoding.insert(path.clone()))
+                .map(|(path, stamp)| decode_thumbnail(path, stamp)),
+        )
     }
 
-    /// The preview for a file in the fan. A picture shows a copy of itself once it's been
-    /// decoded; until then, and for everything else, the file-type icon. Pictures that still
-    /// need decoding are added to `to_decode`.
-    fn preview(
-        &mut self,
-        entry: &Entry,
-        to_decode: &mut Vec<(PathBuf, thumbnails::Stamp)>,
-    ) -> Preview {
+    /// A picture shows a copy of itself once it's been decoded; until then, and for everything
+    /// else, the file-type icon. Pictures that still need decoding are added to `to_decode`.
+    fn preview(&mut self, entry: &Entry, to_decode: &mut Vec<(PathBuf, Stamp)>) -> Preview {
         if let Some(stamp) = entry.picture {
             match thumbnails::cached(&entry.path, stamp) {
                 Lookup::Ready(thumbnail) => return Preview::Picture(thumbnail),
@@ -431,119 +372,101 @@ impl DownloadsStack {
             return Preview::Icon(icon::from_path(entry.path.clone()));
         }
 
-        Preview::Icon(
-            self.icon_cache
-                .entry(entry.icon_names.clone())
-                .or_insert_with(|| file_icon(&entry.icon_names))
-                .clone(),
-        )
+        let handle = self
+            .icon_cache
+            .entry(entry.icon_names.clone())
+            .or_insert_with(|| file_icon(&entry.icon_names));
+        Preview::Icon(handle.clone())
     }
 
-    fn close_popup(&mut self) -> app::Task<Message> {
-        match self.popup.take() {
-            Some(p) => cosmic::surface::surface_task(cosmic::surface::action::destroy_popup(p)),
-            None => Task::none(),
-        }
-    }
-
-    /// Opens `path` with its default app, asking the compositor for an activation token first
+    /// Opens `path` with its default app. An activation token is requested first when possible,
     /// so the app gets focus when it appears.
     fn request_open(&mut self, path: PathBuf) {
-        let Some(tx) = self.token_tx.as_ref() else {
-            open(path, None);
-            return;
-        };
-
-        self.pending_open = Some(path);
-        if tx
-            .send(TokenRequest {
-                app_id: <Self as cosmic::Application>::APP_ID.to_string(),
-                exec: "xdg-open".to_string(),
+        let requested = self.token_tx.as_ref().is_some_and(|tx| {
+            tx.send(TokenRequest {
+                app_id: Self::APP_ID.to_owned(),
+                exec: "xdg-open".to_owned(),
             })
-            .is_err()
-        {
-            tracing::error!("activation token channel closed");
-            if let Some(path) = self.pending_open.take() {
-                open(path, None);
-            }
+            .inspect_err(|_| tracing::error!("activation token channel closed"))
+            .is_ok()
+        });
+
+        if requested {
+            self.pending_open = Some(path);
+        } else {
+            open(path, None);
         }
     }
-}
 
-/// Reads the Downloads folder on a blocking thread. The folder is looked up again each time, so
-/// one created (or moved) after login is picked up.
-fn scan() -> app::Task<Message> {
-    cosmic::task::future(async {
-        let (dir, scan) = tokio::task::spawn_blocking(|| {
-            let dir = downloads::dir();
-            let scan = dir
-                .as_deref()
-                .map(|dir| downloads::scan(dir, MAX_ITEMS))
-                .unwrap_or_default();
-            (dir, scan)
-        })
-        .await
-        .unwrap_or_default();
-        Message::Loaded(dir, scan)
-    })
-}
+    /// The fan, plus the card of downloads in progress between it and the panel.
+    fn stack(&self) -> Element<'_, Message> {
+        let mut parts = vec![self.fan()];
+        if !self.downloading.is_empty() {
+            let card = downloads_card(&self.downloading);
+            if self.core.applet.anchor == PanelAnchor::Top {
+                parts.insert(0, card);
+            } else {
+                parts.push(card);
+            }
+        }
 
-/// Makes the preview of one picture on a blocking thread.
-fn decode_thumbnail(path: PathBuf, stamp: thumbnails::Stamp) -> app::Task<Message> {
-    cosmic::task::future(async move {
-        let _permit = DECODING.acquire().await.ok();
-        let thumbnail = tokio::task::spawn_blocking({
-            let path = path.clone();
-            move || thumbnails::load(&path, stamp)
-        })
-        .await
-        .ok()
-        .flatten();
-        Message::Thumbnail(path, thumbnail)
-    })
-}
-
-fn open(path: PathBuf, token: Option<String>) {
-    let mut cmd = std::process::Command::new("xdg-open");
-    cmd.arg(path);
-    if let Some(token) = token {
-        cmd.env("XDG_ACTIVATION_TOKEN", &token);
-        cmd.env("DESKTOP_STARTUP_ID", &token);
+        iced::widget::Column::with_children(parts)
+            .spacing(CARD_GAP)
+            .align_x(Alignment::End)
+            .padding(FAN_PADDING)
+            // The card asks for the full width; with the column set to shrink, "full" is the
+            // fan's width rather than the popup's maximum.
+            .width(Length::Shrink)
+            .into()
     }
-    tokio::spawn(cosmic_launch::process::spawn(cmd));
-}
 
-/// The first of `names` the icon theme has. The handle keeps the names, so it follows icon theme
-/// changes while the applet runs.
-///
-/// If the theme has none of them, a symbolic generic icon is used instead of an empty image.
-fn file_icon(names: &[String]) -> icon::Handle {
-    let named = || {
-        let (first, rest) = names.split_first()?;
-        Some(
-            icon::from_name(first.clone())
-                .fallback(Some(icon::IconFallback::Names(
-                    rest.iter().cloned().map(Cow::Owned).collect(),
-                )))
-                .size(ICON_SIZE),
-        )
-    };
+    /// One row per file, then "Open in Files". Rows are only as wide as their content and line
+    /// up on the right, so a long name grows the fan to the left and the icons stay put.
+    fn fan(&self) -> Element<'_, Message> {
+        let mut rows: Vec<Element<'_, Message>> = self
+            .files
+            .iter()
+            .enumerate()
+            .map(|(position, (entry, preview))| {
+                fan_row(
+                    &entry.name,
+                    preview.clone(),
+                    position,
+                    Message::Open(entry.path.clone()),
+                )
+            })
+            .collect();
 
-    match named() {
-        Some(found) if found.clone().path().is_some() => found.handle(),
-        _ => icon::from_name("text-x-generic-symbolic")
+        if self.loaded && self.files.is_empty() && self.downloading.is_empty() {
+            rows.push(message_row(fl!("no-downloads")));
+        }
+
+        let folder_icon = icon::from_name("folder-open-symbolic")
             .size(ICON_SIZE)
-            .handle(),
-    }
-}
+            .handle();
+        rows.push(fan_row(
+            fl!("open-in-files"),
+            Preview::Icon(folder_icon),
+            self.files.len(),
+            Message::OpenFolder,
+        ));
 
-/// What sits to the right of a label in the fan.
-#[derive(Debug, Clone)]
-enum Preview {
-    /// A themed icon, or an SVG drawn as is.
-    Icon(icon::Handle),
-    /// A small copy of the picture itself.
-    Picture(Thumbnail),
+        // Keeps the card from getting cramped under a narrow fan.
+        if !self.downloading.is_empty() {
+            rows.push(space::horizontal().width(CARD_MIN_WIDTH).into());
+        }
+
+        // Rows are built nearest-to-the-panel first. With a bottom panel the newest file sits at
+        // the bottom, like the macOS Dock.
+        if self.core.applet.anchor == PanelAnchor::Bottom {
+            rows.reverse();
+        }
+
+        iced::widget::Column::with_children(rows)
+            .spacing(ROW_SPACING)
+            .align_x(Alignment::End)
+            .into()
+    }
 }
 
 impl Preview {
@@ -568,12 +491,88 @@ impl Preview {
     }
 }
 
-/// One row of the fan: the label on a pill, with its icon or preview to the right.
-/// `d` is the distance from the panel and drives the sideways arc.
-fn fan_row<'a>(label: String, preview: Preview, d: usize, msg: Message) -> Element<'a, Message> {
-    let t = (d as f32 / MAX_ITEMS as f32).min(1.0);
+fn popup_limits() -> Limits {
+    Limits::NONE
+        .min_width(1.0)
+        .max_width(POPUP_MAX_WIDTH)
+        .min_height(1.0)
+        .max_height(POPUP_MAX_HEIGHT)
+}
 
-    // One line; a name too long for the label is shortened in the middle to fit.
+/// Reads the Downloads folder on a blocking thread. The folder is looked up each time, so one
+/// created or moved after login is picked up.
+fn scan() -> app::Task<Message> {
+    cosmic::task::future(async {
+        let (dir, scan) = tokio::task::spawn_blocking(|| {
+            let dir = downloads::dir();
+            let scan = dir
+                .as_deref()
+                .map(|dir| downloads::scan(dir, MAX_ITEMS))
+                .unwrap_or_default();
+            (dir, scan)
+        })
+        .await
+        .unwrap_or_default();
+        Message::Loaded(dir, scan)
+    })
+}
+
+/// Makes the preview of one picture on a blocking thread.
+fn decode_thumbnail(path: PathBuf, stamp: Stamp) -> app::Task<Message> {
+    cosmic::task::future(async move {
+        let _permit = DECODING.acquire().await.ok();
+        let thumbnail = tokio::task::spawn_blocking({
+            let path = path.clone();
+            move || thumbnails::load(&path, stamp)
+        })
+        .await
+        .ok()
+        .flatten();
+        Message::Thumbnail(path, thumbnail)
+    })
+}
+
+fn open(path: PathBuf, token: Option<String>) {
+    let mut cmd = std::process::Command::new("xdg-open");
+    cmd.arg(path);
+    if let Some(token) = token {
+        cmd.env("XDG_ACTIVATION_TOKEN", &token);
+        cmd.env("DESKTOP_STARTUP_ID", &token);
+    }
+    tokio::spawn(cosmic_launch::process::spawn(cmd));
+}
+
+/// The first of `names` the icon theme has, or a generic icon instead of an empty image. The
+/// handle keeps the names, so it follows icon theme changes while the applet runs.
+fn file_icon(names: &[String]) -> icon::Handle {
+    names
+        .split_first()
+        .map(|(first, rest)| {
+            icon::from_name(first.clone())
+                .fallback(Some(icon::IconFallback::Names(
+                    rest.iter().cloned().map(Cow::Owned).collect(),
+                )))
+                .size(ICON_SIZE)
+        })
+        .filter(|named| named.clone().path().is_some())
+        .unwrap_or_else(|| icon::from_name("text-x-generic-symbolic").size(ICON_SIZE))
+        .handle()
+}
+
+/// One row of the fan: the label on a pill, with its icon or preview to the right. `position`
+/// counts from the panel and drives the sideways arc.
+fn fan_row<'a>(
+    label: impl Into<Cow<'a, str>> + 'a,
+    preview: Preview,
+    position: usize,
+    on_press: Message,
+) -> Element<'a, Message> {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "both values are at most MAX_ITEMS"
+    )]
+    let along = position.min(MAX_ITEMS) as f32 / MAX_ITEMS as f32;
+
     let label = text::body(label)
         .wrapping(Wrapping::None)
         .ellipsize(Ellipsize::Middle(EllipsizeHeightLimit::Lines(1)));
@@ -589,10 +588,10 @@ fn fan_row<'a>(label: String, preview: Preview, d: usize, msg: Message) -> Eleme
 
     menu_button(content)
         .width(Length::Shrink)
-        .on_press(msg)
+        .on_press(on_press)
         .padding(Padding {
             top: ROW_PADDING,
-            right: ROW_EDGE + ARC_DEPTH * (1.0 - t * t),
+            right: ROW_EDGE + ARC_DEPTH * (1.0 - along * along),
             bottom: ROW_PADDING,
             left: ROW_EDGE,
         })
@@ -600,24 +599,28 @@ fn fan_row<'a>(label: String, preview: Preview, d: usize, msg: Message) -> Eleme
 }
 
 /// The card listing downloads in progress: a centered heading, then each download with its name,
-/// size and a bar across the card's full width. As wide as the fan, no icons.
-fn downloads_card<'a>(downloading: &[Entry]) -> Element<'a, Message> {
+/// size and a bar across the card's full width.
+fn downloads_card(downloading: &[Entry]) -> Element<'_, Message> {
     let heading = widget::container(text::heading(fl!("downloads")))
         .center_x(Length::Fill)
         .padding([0, 0, CARD_SPACING, 0]);
 
-    let mut list = column![heading].spacing(CARD_SPACING).width(Length::Fill);
-    for entry in downloading {
-        if let Some(progress) = entry.progress {
+    let list = downloading
+        .iter()
+        .filter_map(|entry| {
+            let progress = entry.progress?;
             // Chromium's "Unconfirmed 123456" names nothing; it gets its real name when done.
             let name = if entry.unconfirmed {
-                fl!("unnamed-download")
+                Cow::Owned(fl!("unnamed-download"))
             } else {
-                entry.name.clone()
+                Cow::Borrowed(entry.name.as_str())
             };
-            list = list.push(download_row(name, progress));
-        }
-    }
+            Some(download_row(name, progress))
+        })
+        .fold(
+            column![heading].spacing(CARD_SPACING).width(Length::Fill),
+            iced::widget::Column::push,
+        );
 
     widget::container(list)
         .width(Length::Fill)
@@ -628,17 +631,16 @@ fn downloads_card<'a>(downloading: &[Entry]) -> Element<'a, Message> {
 
 /// One download: name on the left, size on the right, and the bar underneath.
 ///
-/// The bar fills up when the size is known. Otherwise it animates while data arrives, and the
-/// size counts up with the speed beside it. Clicking opens the Downloads folder, since the file
-/// can't be opened yet.
-fn download_row<'a>(name: String, progress: Progress) -> Element<'a, Message> {
+/// The bar fills up when the size is known, and otherwise animates while data arrives. Clicking
+/// opens the Downloads folder, since the file can't be opened yet.
+fn download_row(name: Cow<'_, str>, progress: Progress) -> Element<'_, Message> {
     let name = text::body(name)
         .wrapping(Wrapping::None)
         .ellipsize(Ellipsize::Middle(EllipsizeHeightLimit::Lines(1)))
         .width(Length::Fill);
     let caption = text::caption(progress_caption(progress)).wrapping(Wrapping::None);
 
-    let bar: Element<'a, Message> = match (progress.state, progress.fraction()) {
+    let bar: Element<'_, Message> = match (progress.state, progress.fraction()) {
         (State::Active, None) => progress_bar::indeterminate_linear()
             .width(Length::Fill)
             .girth(BAR_GIRTH)
@@ -663,9 +665,8 @@ fn download_row<'a>(name: String, progress: Progress) -> Element<'a, Message> {
         .into()
 }
 
-/// "4.5 MB of 12 MB", "4.5 MB" when the total isn't known, then the speed ("· 2.1 MB/s") once
-/// it's measured. "Stalled" or "Interrupted" goes in front, and no speed, when the download
-/// isn't moving.
+/// "4.5 MB of 12 MB", or "4.5 MB" when the total isn't known, then the speed once it's measured.
+/// A download that isn't moving is marked stalled or interrupted instead of showing a speed.
 fn progress_caption(progress: Progress) -> String {
     let received = downloads::format_size(progress.received);
     let size = match progress.total {
@@ -676,17 +677,15 @@ fn progress_caption(progress: Progress) -> String {
         ),
         None => received,
     };
-    match progress.state {
-        State::Active => match progress.rate {
-            Some(rate) => fl!(
-                "progress-rate",
-                size = size,
-                rate = downloads::format_size(rate)
-            ),
-            None => size,
-        },
-        State::Stalled => fl!("progress-stalled", size = size),
-        State::Interrupted => fl!("progress-interrupted", size = size),
+    match (progress.state, progress.rate) {
+        (State::Active, Some(rate)) => fl!(
+            "progress-rate",
+            size = size,
+            rate = downloads::format_size(rate)
+        ),
+        (State::Active, None) => size,
+        (State::Stalled, _) => fl!("progress-stalled", size = size),
+        (State::Interrupted, _) => fl!("progress-interrupted", size = size),
     }
 }
 
@@ -735,13 +734,14 @@ mod tests {
         widget::{Column, Container, Space},
     };
 
-    /// The renderer the applet draws with. iced's placeholder renderer `()` only exists in debug
-    /// builds, and `nix flake check` runs the tests in release.
+    /// iced's placeholder renderer `()` only exists in debug builds, and `nix flake check` runs
+    /// the tests in release.
     type Renderer = cosmic::Renderer;
 
-    /// The Downloads card asks for the full width, inside a column set to shrink. It must come out
+    /// The Downloads card asks for the full width inside a column set to shrink. It must come out
     /// as wide as the fan beside it, not as wide as the popup allows.
     #[test]
+    #[expect(clippy::float_cmp, reason = "layout sizes here are whole pixels")]
     fn card_is_as_wide_as_the_fan() {
         let fan = Space::new().width(250.0).height(40.0);
         let card: Container<'_, (), cosmic::Theme, Renderer> =

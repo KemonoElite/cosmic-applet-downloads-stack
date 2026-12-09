@@ -2,27 +2,25 @@
 
 //! Download totals from Chromium-based browsers (Brave, Chrome, Chromium, Vivaldi, Edge, ...).
 //!
-//! A `.crdownload` file on its own doesn't say how big the download will be, but the browser keeps
-//! each download's expected size in the `downloads` table of the profile's `History` database. The
-//! browser holds that database locked, so it's copied to the runtime directory, read, and the copy
-//! deleted. Only the paths, sizes and state of unfinished downloads are read, nothing else.
-//!
-//! The browser commits to the database every few seconds, so a copy is only made when the
-//! database has changed since the last read.
+//! A `.crdownload` file doesn't say how big the download will be, but the browser records each
+//! download's expected size in the `downloads` table of the profile's `History` database. The
+//! browser keeps that database locked, so it's copied to the runtime directory, read and deleted
+//! again, and only when it has changed since the last read. Only the paths, sizes and state of
+//! unfinished downloads are read.
 //!
 //! Current versions (checked against Chrome 158) only add a download to the table once it has
-//! finished (an interrupted one isn't added at all), and write it to
-//! `Unconfirmed 123456.crdownload` until then, so a download in progress is usually not found
-//! here. This still helps with browser versions that record downloads as they go.
+//! finished, so a download in progress is usually not found. Versions that record downloads as
+//! they go still get their totals here.
 
-use rusqlite::{Connection, OpenFlags};
 use std::{
     collections::HashMap,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex},
+    sync::{LazyLock, Mutex, PoisonError},
     time::SystemTime,
 };
+
+use rusqlite::{Connection, OpenFlags};
 
 /// Profile folders, relative to `~/.config` (native) or `~/.var/app/<id>/config` (Flatpak).
 const BROWSERS: &[(&str, Option<&str>)] = &[
@@ -40,7 +38,7 @@ const BROWSERS: &[(&str, Option<&str>)] = &[
     ("thorium", None),
 ];
 
-/// Chromium's `DownloadState` values in the history database.
+// Chromium's `DownloadState` values in the history database.
 const STATE_IN_PROGRESS: i64 = 0;
 const STATE_INTERRUPTED: i64 = 4;
 
@@ -66,20 +64,18 @@ static CACHE: LazyLock<Mutex<HashMap<PathBuf, Cached>>> = LazyLock::new(Default:
 /// Unfinished downloads from every Chromium-based browser profile found, keyed by the path of
 /// the `.crdownload` file.
 pub fn unfinished() -> HashMap<PathBuf, Download> {
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     let mut found = HashMap::new();
-    let Ok(mut cache) = CACHE.lock() else {
-        return found;
-    };
 
     for history in history_databases() {
         let Some(stamp) = stamp(&history) else {
             continue;
         };
 
-        let fresh = cache
+        let stale = cache
             .get(&history)
-            .is_some_and(|cached| cached.stamp == stamp);
-        if !fresh {
+            .is_none_or(|cached| cached.stamp != stamp);
+        if stale {
             match read(&history) {
                 Ok(downloads) => {
                     cache.insert(history.clone(), Cached { stamp, downloads });
@@ -92,9 +88,12 @@ pub fn unfinished() -> HashMap<PathBuf, Download> {
         }
 
         if let Some(cached) = cache.get(&history) {
-            for download in &cached.downloads {
-                found.insert(download.current_path.clone(), download.clone());
-            }
+            found.extend(
+                cached
+                    .downloads
+                    .iter()
+                    .map(|download| (download.current_path.clone(), download.clone())),
+            );
         }
     }
 
@@ -141,27 +140,41 @@ fn stamp(history: &Path) -> Option<SystemTime> {
     Some(wal.map_or(main, |wal| wal.max(main)))
 }
 
-fn read(history: &Path) -> Result<Vec<Download>, Box<dyn std::error::Error>> {
-    let dir = scratch_dir()?;
-    let copy = dir.join(format!("History-{}", path_key(history)));
-    let copy_wal = sidecar(&copy, "-wal");
+#[derive(Debug, thiserror::Error)]
+enum ReadError {
+    #[error("file access failed: {0}")]
+    Io(#[from] io::Error),
+    #[error("query failed: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+}
 
-    fs::copy(history, &copy)?;
-    // Recent commits may still be in the write-ahead log; SQLite replays it on open.
-    let wal = sidecar(history, "-wal");
-    if wal.is_file() {
-        fs::copy(&wal, &copy_wal)?;
-    }
+/// Reads the database through a private copy, which is always deleted afterwards.
+fn read(history: &Path) -> Result<Vec<Download>, ReadError> {
+    let copy = scratch_dir()?.join(format!("History-{}", path_key(history)));
 
-    let result = query(&copy);
+    let result = copy_database(history, &copy)
+        .map_err(ReadError::from)
+        .and_then(|()| query(&copy).map_err(ReadError::from));
 
-    for path in [copy.clone(), copy_wal, sidecar(&copy, "-shm")] {
-        let _ = fs::remove_file(path);
+    for suffix in ["", "-wal", "-shm"] {
+        // Not every copy has a log or shared-memory file, so a failure here is expected.
+        let _ = fs::remove_file(sidecar(&copy, suffix));
     }
     result
 }
 
-fn query(db: &Path) -> Result<Vec<Download>, Box<dyn std::error::Error>> {
+/// Copies the database along with its write-ahead log, where recent commits may still be.
+/// Opening the copy replays the log.
+fn copy_database(history: &Path, copy: &Path) -> io::Result<()> {
+    fs::copy(history, copy)?;
+    let wal = sidecar(history, "-wal");
+    if wal.is_file() {
+        fs::copy(&wal, sidecar(copy, "-wal"))?;
+    }
+    Ok(())
+}
+
+fn query(db: &Path) -> rusqlite::Result<Vec<Download>> {
     let conn = Connection::open_with_flags(
         db,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -184,7 +197,7 @@ fn query(db: &Path) -> Result<Vec<Download>, Box<dyn std::error::Error>> {
 }
 
 /// A private folder for the copies: `$XDG_RUNTIME_DIR` (memory-backed) when there is one.
-fn scratch_dir() -> std::io::Result<PathBuf> {
+fn scratch_dir() -> io::Result<PathBuf> {
     let base = dirs::runtime_dir().unwrap_or_else(std::env::temp_dir);
     let dir = base.join("cosmic-applet-downloads-stack");
     fs::create_dir_all(&dir)?;
@@ -285,5 +298,29 @@ mod tests {
 
         assert_eq!(downloads.len(), 1);
         assert_eq!(downloads[0].total, Some(500));
+    }
+
+    /// Copying the write-ahead log can fail after the database itself was copied; the copy of the
+    /// browsing history must not be left behind.
+    #[test]
+    fn copy_is_deleted_when_copying_the_log_fails() {
+        let dir = std::env::temp_dir().join(format!("ds-chromium-fail-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("History");
+        fs::write(&db, b"database").unwrap();
+        fs::write(sidecar(&db, "-wal"), b"log").unwrap();
+
+        let copy = scratch_dir()
+            .unwrap()
+            .join(format!("History-{}", path_key(&db)));
+        let blocked_log = sidecar(&copy, "-wal");
+        fs::create_dir_all(&blocked_log).unwrap();
+
+        let result = read(&db);
+        fs::remove_dir_all(&blocked_log).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert!(matches!(result, Err(ReadError::Io(_))));
+        assert!(!copy.exists());
     }
 }
